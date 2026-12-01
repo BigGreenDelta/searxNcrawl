@@ -36,6 +36,14 @@ pointer goes, and a final confirm, one question at a time.
 question; an unknown site name is reported in one line and the site
 question is asked as usual.
 
+If AliExpress answers every login with `Sorry, there was an issue. Please try
+again later.`, check for a DNS blocker (Pi-hole, AdGuard Home) on the machine
+or network. AliExpress's login check needs its anti-fraud hosts:
+`ynuf.aliapp.org`, `fourier.aliexpress.com`, `fourier.taobao.com`,
+`*.tdum.alibaba.com` and `ae.mmstat.com`. If they resolve to `0.0.0.0`, allow
+them (AdGuard Home: `@@||ynuf.aliapp.org^` and so on), flush the DNS cache and
+log in again. Later refreshes need them too.
+
 ## Let the server read it
 
 | Variable | Meaning |

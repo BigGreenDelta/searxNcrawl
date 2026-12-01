@@ -642,8 +642,9 @@ async def crawl(
     they went. The sheet's first lines say whose prices it shows: the
     user's own (logged in) or new-shopper prices, because there is no
     session or it expired. New-shopper prices are not what the user pays.
-    site_sessions shows the configured session; to log in or refresh it,
-    the user runs the site-login command on the server.
+    site_sessions shows the configured session. To log in or refresh it,
+    the user runs site-login on a desktop with a screen (in a Claude Code
+    terminal session: /web:login, the login skill).
 
     With a client that supports MCP Tasks, a call with 5 or more URLs, or
     2 or more AliExpress item pages, runs as a background task with

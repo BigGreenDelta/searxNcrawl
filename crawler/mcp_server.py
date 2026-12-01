@@ -601,10 +601,28 @@ async def crawl(
     declined the paid tier: do not retry the same URL. For reddit.com use
     reddit_posts / reddit_thread instead: Reddit blocks plain page fetches.
 
+    Call crawl once with all the URLs, not once per URL in a loop. Split a
+    very large batch over a few calls, so one oversized result does not drop
+    everything. Do not repeat a crawl only to get past a failure: each retry
+    of a page that failed every free tier can reach Firecrawl again.
+
     The browser tiers wait for script-loaded content to settle (up to about
     15 s). A page that still shows only "Loading..." placeholders or
     unrendered {{ templates }} comes back as an incomplete page with the text
-    attached, not as the page. Hash routes (#/...) are rendered in a browser.
+    attached, not as the page. "Incomplete page: ..." is a failure: retry
+    with wait_for or wait_ms. Hash routes (#/...) are rendered in a browser.
+
+    Site tricks. MediaWiki (Wikipedia, fan wikis): crawl <page URL>?action=raw
+    or index.php?title=<Page>&action=raw for the wikitext, smaller and more
+    complete than the rendered page. PMC papers behind a bot wall: open
+    access ones are in the public pmc-oa-opendata S3 bucket; list with
+    https://pmc-oa-opendata.s3.amazonaws.com/?list-type=2&prefix=PMC<id>
+    then fetch (xml, txt, pdf, figures, supplements) from
+    https://pmc-oa-opendata.s3.amazonaws.com/PMC<id>.<version>/<file>
+    A PubMed abstract comes from E-utilities:
+    https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=<pmid>&rettype=abstract&retmode=text
+    Thingiverse /thing:<id> pages have a route that returns the counts, file
+    list and print settings the plain page does not hold.
 
     AliExpress item pages (/item/<id>.html) come back as a product sheet:
     price, rating, orders, store, UK shipping, every option group with its
@@ -614,12 +632,18 @@ async def crawl(
     OCR (ocr=false skips it). OCR works to a time budget: every description
     image is listed at the end, marked read or skipped, so the skipped ones
     can still be opened. images=true also returns those images as image
-    content (JPEG, scaled down) for callers that can see images; it costs
-    many tokens, so leave it off unless the text is not enough. An
+    content (JPEG, scaled down) for callers that can see images. Leave it
+    off unless the text is not enough: about 14 images already overflow
+    Claude Code's 25k-token limit for one tool result and the whole result
+    is lost, so crawl one item per call when you need images. An
     AliExpress slider CAPTCHA returns "blocked by AliExpress anti-bot"; do
     not retry it right away. AliExpress pages go out one at a time, 0.5 to
     3 s apart (cached pages do not wait); aliexpress_fetch_log shows how
-    they went.
+    they went. The sheet's first lines say whose prices it shows: the
+    user's own (logged in) or new-shopper prices, because there is no
+    session or it expired. New-shopper prices are not what the user pays.
+    site_sessions shows the configured session; to log in or refresh it,
+    the user runs the site-login command on the server.
 
     With a client that supports MCP Tasks, a call with 5 or more URLs, or
     2 or more AliExpress item pages, runs as a background task with
@@ -632,12 +656,15 @@ async def crawl(
             - json: Full JSON with metadata (including fetched_via and tiers_tried)
         concurrency: Maximum concurrent fetches (default: 3)
         timeout: Per-URL, per-tier timeout in seconds (default: 15, must be >= 1)
-        remove_links: Remove all links from the markdown output (default: false)
+        remove_links: Remove all links and inline images from the markdown
+            output (default: false); keeps large results small
         dedup_mode: Markdown dedup mode - "exact" (default) or "off"
             (applies to the browser tier and authenticated crawls)
         storage_state: Path to Playwright storage_state JSON for authenticated
             crawling; skips the tiers and uses the browser with that session
-        fresh: Ignore the cache and fetch again (default: false)
+        fresh: Ignore the cache and fetch again (default: false). Use it for
+            pages that change (prices, stock, status pages) or when a cached
+            copy looked wrong; not by default.
         wait_for: Wait until this CSS selector matches, or with a "text:"
             prefix until this text is visible (e.g. "text:Delivered"), before
             capture; skips the http tier. Bounded by the settle cap.
@@ -773,6 +800,8 @@ async def crawl_site(
 ):
     """
     Crawl an entire website starting from a seed URL using DFS strategy.
+    Defaults read up to 25 pages at depth 2; lower max_pages and max_depth
+    for a first look.
 
     With a client that supports MCP Tasks this runs as a background task:
     the client gets a task id at once, progress reports pages crawled
@@ -908,7 +937,8 @@ async def search(
         providers: Subset of configured providers to query ('searxng', 'youcom').
             Default: None (all configured providers)
         include_content: Also crawl each result page and add its Markdown as
-            "markdown" (or "crawl_error" if the page fails). Default: false
+            "markdown" (or "crawl_error" if the page fails). Default: false.
+            It crawls every result page: lower max_results with it.
 
     Returns:
         JSON string {query, number_of_results, results}. Each result has
@@ -996,6 +1026,8 @@ async def reddit_posts(
     Without query: a live subreddit listing from Reddit RSS (hot, new, top,
     rising, controversial; time applies to top/controversial). With query
     and/or author: keyword search in the Arctic Shift archive, newest first.
+    Archive scores settle about 36 h after posting; very fresh posts can be
+    missing.
     Each post shows its id; pass the id or URL to reddit_thread for comments.
 
     Args:

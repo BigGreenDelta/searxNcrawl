@@ -109,6 +109,12 @@ The command may come with a site name, as in `/web:login aliexpress`.
 - `the window closed before a login was seen`: the login check did not see
   the site's login cookie. Ask whether the user really was logged in; only on
   yes, run again with `--accept-unconfirmed`.
+- The site shows `Sorry, there was an issue. Please try again later.` on
+  every login method: a DNS blocker (Pi-hole, AdGuard Home) answers
+  `0.0.0.0` for the site's anti-fraud hosts, so its login check fails. For
+  AliExpress check `ynuf.aliapp.org`, `fourier.aliexpress.com`,
+  `fourier.taobao.com`, `*.tdum.alibaba.com` and `ae.mmstat.com`; the user
+  allow-lists the blocked ones, flushes the DNS cache and logs in again.
 - An `op` error: report its one line. A service account may lack write rights
   to that vault or the right to create vaults; offer another vault.
 

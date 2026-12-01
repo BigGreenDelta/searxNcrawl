@@ -122,8 +122,10 @@ The server publishes one skill over the MCP Skills extension
 for callers. It says which tool fits which site (Reddit, MediaWiki, PMC,
 Thingiverse, AliExpress), what an empty page, an incomplete page or a
 `Blocked:` result means, when a retry can reach the paid Firecrawl tier, and
-how to keep results small. The server `instructions` stay short and point to
-it.
+how to keep results small. The same tips sit in each tool's description, so a
+caller that never loads the skill (`claude -p`, Agent SDK apps, clients
+without MCP skills) still gets them. The server `instructions` stay short and
+name the skill as an optional longer read.
 
 - Clients that support the extension list it with `skills/list` and load it
   with `skills/get` and `resources/read`; it needs a 2026-07-28 connection.

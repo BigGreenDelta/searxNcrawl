@@ -458,7 +458,7 @@ def session_line(state: Optional[str], why: str = "") -> str:
         reason = f" ({why})" if why else ""
         return (
             "- **Prices:** your AliExpress session has expired or was not "
-            f"accepted{reason}, so {fallback}. Log in again (`login` skill)."
+            f"accepted{reason}, so {fallback}. Log in again with site-login on a desktop."
         )
     if state == SESSION_ERROR:
         reason = f" ({why})" if why else ""
@@ -469,7 +469,7 @@ def session_line(state: Optional[str], why: str = "") -> str:
     if state == NO_SESSION:
         return (
             f"- **Prices:** logged out (no AliExpress session on this server), "
-            f"so {fallback}. Log in with the `login` skill."
+            f"so {fallback}. Log in with site-login on a desktop."
         )
     return ""
 

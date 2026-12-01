@@ -91,6 +91,15 @@ def test_instructions_name_every_tool_and_the_skill():
         assert name in text, name
 
 
+def test_instructions_do_not_require_the_skill():
+    # Only interactive Claude Code terminal sessions load MCP skills; the
+    # tool descriptions carry the tips everywhere else.
+    text = mcp_server.SERVER_INSTRUCTIONS
+    assert "Load the" not in text
+    assert "optional" in text
+    assert "description" in text
+
+
 LOGIN_URI = "skill://login/SKILL.md"
 LOGIN_FILE = mcp_server.SKILLS_DIR / "login" / "SKILL.md"
 

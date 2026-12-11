@@ -67,6 +67,9 @@ def _amazon(tree) -> dict[str, str]:
         tree,
         [
             '//*[@id="corePriceDisplay_desktop_feature_div"]//*[contains(@class,"apex-pricetopay-value")]//*[contains(@class,"a-offscreen")]',
+            # Newer pages leave a-offscreen blank and show the price beside it;
+            # the generic a-price fallback below would then pick a unit price.
+            '//*[@id="corePriceDisplay_desktop_feature_div"]//*[contains(@class,"apex-pricetopay-value")]/span[@aria-hidden="true"]',
             '//*[@id="corePriceDisplay_desktop_feature_div"]//*[contains(@class,"a-price")]//*[contains(@class,"a-offscreen")]',
             '//*[@id="corePrice_feature_div"]//*[contains(@class,"a-offscreen")]',
             '//*[contains(@class,"apex-pricetopay-value")]//*[contains(@class,"a-offscreen")]',
@@ -81,6 +84,16 @@ def _amazon(tree) -> dict[str, str]:
     )
     if availability:
         facts["Availability"] = availability[:120]
+    delivery = _first_text(
+        tree,
+        [
+            '//*[@id="mir-layout-DELIVERY_BLOCK"]',
+            '//*[@id="deliveryBlockMessage"]',
+        ],
+    )
+    if delivery:
+        # The first line only: "FREE delivery <dates> ...", without the links.
+        facts["Delivery"] = re.split(r" Details\b", delivery, maxsplit=1)[0][:160]
     bought = _first_text(tree, ['//*[@id="social-proofing-faceout-title-tk_bought"]'])
     if bought:
         facts["Recent sales"] = bought

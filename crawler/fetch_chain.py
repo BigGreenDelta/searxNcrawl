@@ -44,7 +44,7 @@ import logging
 import os
 import re
 import time
-from typing import Awaitable, Callable, Iterable, List, Optional
+from typing import Any, Awaitable, Callable, Iterable, List, Optional
 
 from .config import PLACEHOLDER_PATTERNS, SETTLE_CAP_MS, TEMPLATE_PATTERN, PageWait
 from .document import CrawledDocument
@@ -328,10 +328,20 @@ def metadata_only(doc: CrawledDocument, html: str) -> Optional[str]:
     )
 
 
+def amazon_shell(doc: CrawledDocument, html: str) -> Optional[str]:
+    """An Amazon product page frame without the product (see amazon.product_shell)."""
+    from . import amazon
+
+    if amazon.product_shell(doc.final_url or doc.request_url, html):
+        return "Amazon product page without the product (page frame only)"
+    return None
+
+
 def needs_browser(doc: CrawledDocument, html: str) -> Optional[str]:
     """Why an accepted http page should still be rendered, or None."""
     return (
-        loading_shell(doc.markdown or "")
+        amazon_shell(doc, html)
+        or loading_shell(doc.markdown or "")
         or script_shell(doc, html)
         or metadata_only(doc, html)
         or partial_extraction(doc, html)
@@ -459,11 +469,17 @@ def _doc_from_scrapling(url: str, resp, tier: str) -> tuple[CrawledDocument, str
 
 
 async def _tier_http(
-    url: str, timeout: int, proxy: Optional[str] = None
+    url: str,
+    timeout: int,
+    proxy: Optional[str] = None,
+    cookies: Optional[dict] = None,
 ) -> tuple[CrawledDocument, str]:
     from scrapling.fetchers import AsyncFetcher
 
-    extra = {"proxy": proxy} if proxy else {}
+    extra: dict = {"proxy": proxy} if proxy else {}
+    if cookies:
+        # A site session (Amazon UK): in memory only, never logged.
+        extra["cookies"] = cookies
     resp = await AsyncFetcher.get(
         url,
         impersonate="chrome",
@@ -610,6 +626,61 @@ def _add_product_facts(doc: CrawledDocument, html: str) -> None:
         doc.metadata["product_facts"] = True
 
 
+_FACTS_HEAD = "## Product facts (from page markup)\n\n"
+
+
+async def _add_amazon_variants(
+    doc: CrawledDocument, html: str, session: Optional[Any] = None
+) -> None:
+    """On amazon.co.uk product pages: whose prices these are, and every variant's price.
+
+    ``session`` is the :class:`amazon.SessionInfo` the http tier used (its
+    cookies go with the price calls too), or None when the page was fetched
+    without one.
+    """
+    from . import amazon
+
+    url = doc.final_url or doc.request_url
+    if not amazon.uk_product(url) or not html:
+        return
+    try:
+        login = amazon.page_login(html)
+        tw = amazon.twister(html)
+        table = ""
+        if tw is not None:
+            problems = await amazon.price_variants(
+                url, tw, cookies=session.cookies if session else None
+            )
+            avail = ""
+            found = re.search(r"\*\*Availability:\*\* ([^\n]*)", doc.markdown or "")
+            if found:
+                avail = found.group(1)
+            table = amazon.variants_markdown(tw, avail, problems)
+            doc.metadata["amazon_variants"] = len(tw.variants)
+            if problems:
+                doc.metadata["warning"] = "variant prices: " + "; ".join(
+                    dict.fromkeys(problems)
+                )
+        line = amazon.session_line(login, bool(tw and tw.prime), session)
+    except Exception as exc:  # never lose a page over its extras
+        LOGGER.debug("Amazon variants failed for %s: %s", url, exc)
+        return
+    doc.metadata["session"] = login or "unknown"
+    if session is not None and session.configured and login != amazon.LOGGED_IN:
+        # A session is configured but this sheet is logged out: do not keep
+        # it, so the next fetch after a fresh login is not served from cache.
+        doc.metadata["no_cache"] = True
+    text = doc.markdown or ""
+    if text.startswith(_FACTS_HEAD):
+        end = text.find("\n\n", len(_FACTS_HEAD))
+        end = len(text) if end < 0 else end + 1
+        facts = _FACTS_HEAD + line + "\n" + text[len(_FACTS_HEAD) : end]
+        doc.markdown = facts + ("\n" + table if table else "") + text[end:]
+    else:
+        head = _FACTS_HEAD + line + "\n"
+        doc.markdown = head + ("\n" + table if table else "") + "\n" + text
+
+
 _CONTACT_PATH = re.compile(
     r"contact|about|support|help|impressum|kontakt|find-us|locations?|stores?|branch",
     re.IGNORECASE,
@@ -703,6 +774,8 @@ async def fetch(
     tells site routes that read text from images (AliExpress descriptions)
     to skip it; such a page is cached apart from the OCR one.
     """
+    from . import amazon
+
     cache = _get_cache()
     variant = _cache_variant(url, ocr)
     if not fresh:
@@ -727,6 +800,8 @@ async def fetch(
             cache.put(routed, variant)
         return routed
 
+    # Amazon UK product pages: the session the http tier sends, if any.
+    amazon_session = amazon.session_for(url)
     blocked_seen = False
     # Why the http text looked partial (script shell, low coverage), if it did.
     partial: Optional[str] = None
@@ -783,6 +858,9 @@ async def fetch(
             else:
                 tier_timeout = _tier_timeout(tier, timeout, wait)
                 extra = {"wait": wait} if wait and tier != "http" else {}
+                cookies = amazon_session.cookies if amazon_session else None
+                if tier == "http" and cookies:
+                    extra["cookies"] = cookies
                 doc, html = await _RUNNERS[tier](url, tier_timeout, **extra)
         except Exception as exc:
             attempts.append(f"{tier}: {type(exc).__name__}: {exc}"[:300])
@@ -798,6 +876,13 @@ async def fetch(
             continue
         if html and doc.status != "failed":
             _add_product_facts(doc, html)
+            if not amazon_shell(doc, html):
+                used = amazon_session
+                if tier != "http" and used is not None and used.configured:
+                    used = amazon.SessionInfo(
+                        None, True, f"the {tier} tier sends no session"
+                    )
+                await _add_amazon_variants(doc, html, used)
             _add_contact_links(doc, html)
         problem = _verdict(doc, html)
         elapsed = time.monotonic() - start
@@ -844,7 +929,8 @@ async def fetch(
             LOGGER.info("Fetched %s via %s in %.1fs", url, tier, elapsed)
             doc.metadata["tiers_tried"] = attempts + [f"{tier}: ok"]
             doc.request_url = url
-            cache.put(doc)
+            if not doc.metadata.get("no_cache"):
+                cache.put(doc, variant)
             return doc
         LOGGER.info("Tier %s rejected %s in %.1fs: %s", tier, url, elapsed, problem)
         attempts.append(f"{tier}: {problem}")
@@ -907,7 +993,8 @@ async def fetch(
             return _incomplete(best, partial or "partial page", attempts, url)
         # Nothing passed the length check, but a short page beats no page.
         best.metadata["warning"] = "short page: no tier returned more than this"
-        cache.put(best)
+        if not best.metadata.get("no_cache"):
+            cache.put(best, variant)
         return best
 
     return CrawledDocument(
@@ -935,6 +1022,11 @@ def _cache_variant(url: str, ocr: bool) -> str:
 
     found = site_routes.match(url)
     if found is None:
+        from . import amazon, site_sessions
+
+        # Logged-in and logged-out Amazon sheets never share a cache entry.
+        if amazon.uk_product(url) and "amazon" in site_sessions.configured_refs():
+            return "session"
         return ""
     route = found[0]
     parts = []

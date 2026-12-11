@@ -196,7 +196,8 @@ def test_status_holds_no_secret(monkeypatch):
             "site": "aliexpress",
             "op_ref": "op://vault/item/storage_state",
             "op_sign_in": site_sessions.TOKEN_ENV,
-        }
+        },
+        {"site": "amazon", "op_ref": None, "op_sign_in": None},
     ]
     assert FAKE_TOKEN not in json.dumps(rows)
 

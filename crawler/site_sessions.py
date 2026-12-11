@@ -1,7 +1,7 @@
 """Logged-in site sessions that live in memory only.
 
 A site session is the cookie part of a Playwright ``storage_state`` for one
-site (AliExpress first). It is a secret: it never goes to a file, a log, the
+site (AliExpress, Amazon UK). It is a secret: it never goes to a file, a log, the
 fetch cache, a command line or an environment variable of this process.
 
 ``SITE_SESSIONS`` names a 1Password reference per site
@@ -74,6 +74,16 @@ SITES: dict[str, Site] = {
         # Havana (Alibaba's login) sets _hvn_login after sign-in, and
         # xman_us_t carries x_lid (the login id) only for a signed-in buyer.
         login_cookies=(("_hvn_login", ""), ("xman_us_t", "x_lid=")),
+    ),
+    "amazon": Site(
+        name="amazon",
+        title="Amazon UK",
+        login_url="https://www.amazon.co.uk/gp/sign-in.html",
+        domains=("amazon.co.uk",),
+        home_url="https://www.amazon.co.uk/",
+        # at-acbuk / sess-at-acbuk are Amazon UK's sign-in tokens. Unverified
+        # here until a real login shows them.
+        login_cookies=(("at-acbuk", ""), ("sess-at-acbuk", "")),
     ),
 }
 

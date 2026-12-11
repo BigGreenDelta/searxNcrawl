@@ -1108,7 +1108,7 @@ async def aliexpress_fetch_log(days: int = 7):
 @mcp.tool
 async def site_sessions():
     """
-    Which logged-in site sessions this server uses (AliExpress today).
+    Which logged-in site sessions this server uses (AliExpress, Amazon UK).
 
     Non-secret status only: per site, the 1Password reference the route reads
     at fetch time (SITE_SESSIONS) and where op gets its sign-in from. Whether

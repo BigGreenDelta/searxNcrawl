@@ -37,6 +37,8 @@ def _offline(monkeypatch):
         return None
 
     monkeypatch.setattr(amazon, "_sleep", no_sleep)
+    monkeypatch.setattr(amazon, "_answers", {})
+    monkeypatch.setattr(amazon, "_turns", __import__("weakref").WeakKeyDictionary())
 
     async def no_network(url, cookies):
         raise AssertionError("a test reached the network")
@@ -270,14 +272,18 @@ def test_configured_session_sends_only_amazon_uk_cookies(monkeypatch):
     assert fetch_chain._cache_variant(DUSTER_URL, True) == "session"
 
 
-def test_configured_session_without_login_cookie_is_not_used(monkeypatch):
+def test_session_without_known_login_cookie_is_still_sent(monkeypatch):
+    # The login cookie names are unconfirmed: the page greeting decides.
     monkeypatch.setenv("SITE_SESSIONS", "amazon=op://v/i/f")
-    cookies = [{"name": "session-id", "value": FAKE, "domain": ".amazon.co.uk", "path": "/", "expires": -1}]
+    cookies = [
+        {"name": "session-id", "value": FAKE, "domain": ".amazon.co.uk", "path": "/", "expires": -1},
+        {"name": "other", "value": FAKE, "domain": ".example.test", "path": "/", "expires": -1},
+    ]
     monkeypatch.setattr(
         site_sessions, "get", lambda name: (site_sessions.Session(name, cookies), None)
     )
     info = amazon.session_for(DUSTER_URL)
-    assert info.configured and info.cookies is None
+    assert info.configured and info.cookies == {"session-id": FAKE}
     assert "expired" in info.why
 
 
@@ -307,4 +313,77 @@ async def test_fetch_sends_session_cookies_and_labels_a_logged_out_sheet(monkeyp
     # The page still greets a signed-out shopper: the sheet says so, and is not kept.
     assert "logged out (the Amazon session was not accepted)" in doc.markdown
     assert doc.metadata["no_cache"] is True
+    assert "| B0GC5536J3 | £19.09 |" in doc.markdown
+
+
+async def test_price_calls_wait_their_turn(monkeypatch):
+    waits: list[float] = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(amazon, "_sleep", sleep)
+    monkeypatch.setattr(amazon, "_clock", lambda: 100.0)
+    monkeypatch.setattr(amazon, "_uniform", lambda low, high: 1.0)
+    tw = amazon.twister(TEE)
+    await amazon.price_variants(TEE_URL, tw, fetcher=Slots(""))
+    assert waits == [1.0] * 4  # five calls, a gap before each but the first
+
+
+async def test_answers_are_reused_for_a_while():
+    slots = Slots(DUSTER_SLOTS)
+    await amazon.price_variants(DUSTER_URL, amazon.twister(DUSTER), fetcher=slots)
+    again = amazon.twister(DUSTER)
+    await amazon.price_variants(DUSTER_URL, again, fetcher=slots)
+    assert len(slots.urls) == 1
+    assert {v.asin: v.price for v in again.variants}["B0GC5536J3"] == "£19.09"
+    # A logged-in sheet never takes a logged-out answer.
+    await amazon.price_variants(
+        DUSTER_URL, amazon.twister(DUSTER), cookies={"a": FAKE}, fetcher=slots
+    )
+    assert len(slots.urls) == 2
+
+
+async def test_non_product_page_gets_no_header(monkeypatch):
+    slots = Slots(DUSTER_SLOTS)
+    monkeypatch.setattr(amazon, "_http_get", slots)
+    doc = CrawledDocument(
+        request_url=DUSTER_URL, final_url=DUSTER_URL, status="success", markdown="Continue shopping"
+    )
+    await fetch_chain._add_amazon_variants(doc, "<html><body>Continue shopping</body></html>", None)
+    assert doc.markdown == "Continue shopping"
+    assert "session" not in doc.metadata
+    assert slots.urls == []
+
+
+async def test_only_the_returned_page_is_priced(monkeypatch):
+    # http is turned down (here as a soft block), the browser returns the
+    # page: one round of price calls, not one per tier.
+    monkeypatch.setenv("FETCH_TIERS", "http,browser")
+    monkeypatch.setenv("FETCH_MIN_CHARS", "400")
+    slots = Slots(DUSTER_SLOTS)
+    monkeypatch.setattr(amazon, "_http_get", slots)
+
+    def tier(name: str, markdown: str):
+        async def run(url, timeout, **kwargs):
+            doc = CrawledDocument(
+                request_url=url, final_url=url, status="success",
+                markdown=markdown, metadata={"fetched_via": name, "status_code": 200},
+            )
+            return doc, DUSTER
+
+        return run
+
+    monkeypatch.setattr(
+        fetch_chain,
+        "_RUNNERS",
+        {
+            "http": tier("http", "Click the button below to continue shopping"),
+            "browser": tier("browser", "word " * 200),
+        },
+    )
+    doc = await fetch_chain.fetch(DUSTER_URL)
+    assert doc.metadata["fetched_via"] == "browser"
+    assert len(slots.urls) == 1
+    assert doc.markdown.count("## Variants") == 1
     assert "| B0GC5536J3 | £19.09 |" in doc.markdown

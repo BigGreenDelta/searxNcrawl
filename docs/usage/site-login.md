@@ -112,7 +112,8 @@ page's Prime flag), not from the configuration:
   Delivery dates on a logged-out sheet are not Prime dates.
 
 The login cookies the server looks for (`at-acbuk`, `sess-at-acbuk`) are not
-yet confirmed on a real login. Logged-in and logged-out Amazon sheets are
+yet confirmed on a real login, so the session's cookies are sent even when
+neither is there, and the page's greeting decides which line the sheet gets. Logged-in and logged-out Amazon sheets are
 cached apart, and a logged-out sheet shown while a session is configured is
 not cached.
 

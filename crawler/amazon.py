@@ -7,13 +7,14 @@ which ASIN is which option (``dimensionToAsinMap``, ``variationValues``,
 own swatch price call (``ajaxUrlParams``). The swatches start empty and the
 page fills them from ``/gp/product/ajax/twisterDimensionSlotsDefault``, eight
 ASINs per call. This module does the same: it reads the twister data from the
-fetched HTML, asks that endpoint for the other variants' prices, in batches of
-eight with a short random gap between batches, and writes a variants table.
+fetched HTML, asks that endpoint for the variants' prices in batches of eight,
+and writes a variants table.
 
 Only amazon.co.uk product pages get the extra calls, and only when the page
 held twister data; at most ``MAX_PRICED`` variants are priced per page. The
-whole page, table included, is kept in the fetch cache, so a repeat costs
-nothing.
+calls go out one at a time across the whole process, a random 0.5 to 1.5 s
+apart, and their answers are kept in memory for five minutes. The page,
+table included, is kept in the fetch cache, so a repeat costs nothing.
 
 Sessions: when ``SITE_SESSIONS`` names an ``amazon`` session, the http tier
 sends its cookies with the page request and the price calls, so both show one
@@ -29,6 +30,8 @@ import json
 import logging
 import random
 import re
+import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote, urlparse
@@ -47,10 +50,12 @@ BATCH = 8
 MAX_PRICED = 48
 GAP_MIN_S, GAP_MAX_S = 0.5, 1.5
 SLOT_TIMEOUT_S = 15
+SLOT_TTL_S = 300
 
 # Patchable in tests.
 _sleep = asyncio.sleep
 _uniform = random.uniform
+_clock = time.monotonic
 
 # Whose prices a sheet shows.
 LOGGED_IN = "logged_in"
@@ -306,6 +311,36 @@ def parse_slots(text: str) -> dict[str, tuple[str, str]]:
     return out
 
 
+class _Turns:
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.last: Optional[float] = None
+
+
+# One queue per event loop: an asyncio.Lock belongs to the loop it runs on.
+_turns: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Turns]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+async def _wait_turn() -> None:
+    """Let price calls out one at a time, a random gap apart, process-wide."""
+    loop = asyncio.get_running_loop()
+    turns = _turns.get(loop)
+    if turns is None:
+        turns = _turns[loop] = _Turns()
+    async with turns.lock:
+        if turns.last is not None:
+            delay = turns.last + _uniform(GAP_MIN_S, GAP_MAX_S) - _clock()
+            if delay > 0:
+                await _sleep(delay)
+        turns.last = _clock()
+
+
+# (ASIN, with a session) -> (time, price, was). In memory only.
+_answers: dict[tuple[str, bool], tuple[float, str, str]] = {}
+
+
 # (url, cookies) -> (HTTP status, body text)
 SlotFetcher = Callable[[str, Optional[dict]], Awaitable[tuple[Optional[int], str]]]
 
@@ -338,13 +373,20 @@ async def price_variants(
     """Fill in ``price``/``was`` of the variants; returns problems seen."""
     fetcher = fetcher or _http_get
     # The selected variant too, so every row has a price from one source.
-    todo = sorted(tw.variants, key=lambda v: v.asin != tw.current)[:MAX_PRICED]
+    wanted = sorted(tw.variants, key=lambda v: v.asin != tw.current)[:MAX_PRICED]
     by_asin = {v.asin: v for v in tw.variants}
     problems: list[str] = []
-    landing = tw.current or (todo[0].asin if todo else "")
-    for n, start in enumerate(range(0, len(todo), BATCH)):
-        if n:
-            await _sleep(_uniform(GAP_MIN_S, GAP_MAX_S))
+    landing = tw.current or (wanted[0].asin if wanted else "")
+    now = _clock()
+    todo = []
+    for v in wanted:
+        kept = _answers.get((v.asin, bool(cookies)))
+        if kept and now - kept[0] < SLOT_TTL_S:
+            v.price, v.was, v.priced = kept[1], kept[2], True
+        else:
+            todo.append(v)
+    for start in range(0, len(todo), BATCH):
+        await _wait_turn()
         batch = [v.asin for v in todo[start : start + BATCH]]
         url = slot_url(page_url, batch, landing, tw.ajax_params)
         try:
@@ -359,6 +401,8 @@ async def price_variants(
             v = by_asin.get(asin)
             if v is not None:
                 v.price, v.was, v.priced = price, was, True
+                if price:
+                    _answers[(asin, bool(cookies))] = (_clock(), price, was)
         for asin in batch:
             by_asin[asin].priced = True  # asked and answered, priced or not
     return problems
@@ -398,14 +442,22 @@ def session_for(url: str) -> Optional[SessionInfo]:
     if session is None:
         return SessionInfo(None, True, why or "session could not be read")
     spec = site_sessions.SITES["amazon"]
-    if not site_sessions.has_login_cookie(session.cookies, spec):
-        return SessionInfo(None, True, "the saved Amazon login has expired")
     cookies = {
         str(c["name"]): str(c["value"])
         for c in session.cookies
         if site_sessions._on_domain(c, spec.login_domain)
     }
-    return SessionInfo(cookies or None, True, "" if cookies else "no amazon.co.uk cookies")
+    if not cookies:
+        return SessionInfo(None, True, "the saved session has no amazon.co.uk cookies")
+    # The login cookie names are not confirmed yet, so the cookies go out
+    # either way and the page's own greeting decides; without one, the reason
+    # is ready for a logged-out sheet.
+    why = (
+        ""
+        if site_sessions.has_login_cookie(session.cookies, spec)
+        else "the saved Amazon login has expired or was not captured"
+    )
+    return SessionInfo(cookies, True, why)
 
 
 def page_login(html: str) -> Optional[str]:

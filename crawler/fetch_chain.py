@@ -644,8 +644,11 @@ async def _add_amazon_variants(
     if not amazon.uk_product(url) or not html:
         return
     try:
-        login = amazon.page_login(html)
         tw = amazon.twister(html)
+        if tw is None and not (doc.markdown or "").startswith(_FACTS_HEAD):
+            # Not a product page (an interstitial, a CAPTCHA): nothing to add.
+            return
+        login = amazon.page_login(html)
         table = ""
         if tw is not None:
             problems = await amazon.price_variants(
@@ -774,7 +777,7 @@ async def fetch(
     tells site routes that read text from images (AliExpress descriptions)
     to skip it; such a page is cached apart from the OCR one.
     """
-    from . import amazon
+    from . import amazon, site_routes
 
     cache = _get_cache()
     variant = _cache_variant(url, ocr)
@@ -802,6 +805,18 @@ async def fetch(
 
     # Amazon UK product pages: the session the http tier sends, if any.
     amazon_session = amazon.session_for(url)
+    # Variant prices cost extra requests: they are added only to the page the
+    # chain returns, not to every tier's attempt.
+    amazon_pending: dict[int, tuple[str, Any]] = {}
+
+    async def amazon_finish(chosen: CrawledDocument) -> CrawledDocument:
+        pending = amazon_pending.pop(id(chosen), None)
+        if pending is not None:
+            await _add_amazon_variants(chosen, *pending)
+        return chosen
+
+    # The tier path keeps a route's cache word only for URLs no route handles.
+    tier_variant = variant if site_routes.match(url) is None else ""
     blocked_seen = False
     # Why the http text looked partial (script shell, low coverage), if it did.
     partial: Optional[str] = None
@@ -876,13 +891,13 @@ async def fetch(
             continue
         if html and doc.status != "failed":
             _add_product_facts(doc, html)
-            if not amazon_shell(doc, html):
+            if amazon_session is not None and not amazon_shell(doc, html):
                 used = amazon_session
-                if tier != "http" and used is not None and used.configured:
+                if tier != "http" and used.configured:
                     used = amazon.SessionInfo(
                         None, True, f"the {tier} tier sends no session"
                     )
-                await _add_amazon_variants(doc, html, used)
+                amazon_pending[id(doc)] = (html, used)
             _add_contact_links(doc, html)
         problem = _verdict(doc, html)
         elapsed = time.monotonic() - start
@@ -929,8 +944,9 @@ async def fetch(
             LOGGER.info("Fetched %s via %s in %.1fs", url, tier, elapsed)
             doc.metadata["tiers_tried"] = attempts + [f"{tier}: ok"]
             doc.request_url = url
+            await amazon_finish(doc)
             if not doc.metadata.get("no_cache"):
-                cache.put(doc, variant)
+                cache.put(doc, tier_variant)
             return doc
         LOGGER.info("Tier %s rejected %s in %.1fs: %s", tier, url, elapsed, problem)
         attempts.append(f"{tier}: {problem}")
@@ -944,7 +960,7 @@ async def fetch(
             # Paid tier declined (or not yet approved): hand back the partial
             # text, marked incomplete, with what the spend question needs.
             return _incomplete(
-                partial_doc,
+                await amazon_finish(partial_doc),
                 partial or "partial page",
                 attempts,
                 url,
@@ -980,7 +996,7 @@ async def fetch(
             best, partial = None, None
     if best is None and shell_doc is not None:
         return _incomplete(
-            shell_doc,
+            await amazon_finish(shell_doc),
             shell or "script shell",
             attempts,
             url,
@@ -989,12 +1005,13 @@ async def fetch(
     if best is not None:
         best.metadata["tiers_tried"] = attempts
         best.request_url = url
+        await amazon_finish(best)
         if best is partial_doc:
             return _incomplete(best, partial or "partial page", attempts, url)
         # Nothing passed the length check, but a short page beats no page.
         best.metadata["warning"] = "short page: no tier returned more than this"
         if not best.metadata.get("no_cache"):
-            cache.put(best, variant)
+            cache.put(best, tier_variant)
         return best
 
     return CrawledDocument(

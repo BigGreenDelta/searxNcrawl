@@ -861,6 +861,76 @@ _RUNNERS = {
 }
 
 
+# Why an http page looked incomplete, for which Firecrawl Local gets a quick
+# try before a browser: its own fetch and HTML cleaner can see what
+# trafilatura dropped. Pages that only scripts fill (loading placeholders, an
+# empty app root) are left to the browser: a plain fetch cannot help there.
+_SECOND_OPINION_ON = ("script shell", "partial text", "Amazon product page")
+
+
+def second_opinion_wanted(reason: str) -> bool:
+    return reason.startswith(_SECOND_OPINION_ON)
+
+
+async def _second_opinion(
+    url: str,
+    reason: str,
+    http_doc: CrawledDocument,
+    attempts: list[str],
+    amazon_session: Any,
+    amazon_pending: dict,
+    opinion: dict,
+) -> Optional[CrawledDocument]:
+    """Firecrawl Local's page when it passes the router's own checks, else None.
+
+    The page gets the same extras as an http page (product facts, Amazon
+    variants, contact links), read from the HTML Firecrawl Local fetched.
+    It is accepted only if it is not a challenge, is long enough and is not
+    itself a shell or partial page; otherwise the browser tiers go on as
+    before. ``opinion`` collects the outcome for the log.
+    """
+    from . import amazon
+
+    waited = await page_pacing.wait_turn(url)
+    result = await firecrawl_local.scrape(
+        url, timeout=firecrawl_local.second_timeout(), raw_html=True
+    )
+    if result is None:  # not running, or refused: the chain goes on as before
+        return None
+    doc, html = result.doc, result.html
+    if doc.status != "failed" and html:
+        _add_product_facts(doc, html)
+        if amazon_session is not None and not amazon_shell(doc, html):
+            used = amazon_session
+            if used.configured:
+                used = amazon.SessionInfo(None, True, "the local tier sends no session")
+            amazon_pending[id(doc)] = (html, used)
+        _add_contact_links(doc, html)
+    problem = _verdict(doc, html) or needs_browser(doc, html)
+    if problem is None and result.needs_javascript:
+        problem = "Firecrawl Local says the page needs JavaScript"
+    page_pacing.record(
+        url, "local", result.seconds, _outcome(doc, problem), waited=waited, note=problem or ""
+    )
+    opinion.update(
+        outcome="won" if problem is None else ("error" if doc.status == "failed" else "lost"),
+        trigger=reason.split(" (")[0],
+        seconds=result.seconds,
+        http_chars=len(http_doc.markdown or ""),
+        local_chars=len(doc.markdown or ""),
+        reason=problem,
+        ended=time.monotonic(),
+    )
+    if problem is None:
+        LOGGER.info("Firecrawl Local second opinion won for %s in %.1fs", url, result.seconds)
+        doc.metadata["second_opinion"] = reason
+        return doc
+    LOGGER.info("Firecrawl Local second opinion lost for %s: %s", url, problem)
+    attempts.append(f"local: second opinion lost: {problem}")
+    amazon_pending.pop(id(doc), None)
+    return None
+
+
 async def fetch(
     url: str,
     *,
@@ -879,6 +949,44 @@ async def fetch(
     tells site routes that read text from images (AliExpress descriptions)
     to skip it; such a page is cached apart from the OCR one.
     """
+    opinion: dict = {}
+    doc = await _fetch(
+        url,
+        approve=approve,
+        tiers=tiers,
+        timeout=timeout,
+        fresh=fresh,
+        wait=wait,
+        ocr=ocr,
+        opinion=opinion,
+    )
+    if opinion:
+        # One log line per second opinion; after a loss, also how the rest of
+        # the chain went, so a week of use shows what the try saves or costs.
+        outcome = opinion.pop("outcome")
+        ended = opinion.pop("ended")
+        if outcome != "won":
+            opinion["after_seconds"] = time.monotonic() - ended
+            opinion["final_tier"] = (
+                "incomplete"
+                if doc.metadata.get("incomplete")
+                else doc.metadata.get("fetched_via") if doc.status != "failed" else "none"
+            )
+        firecrawl_local.record("second_opinion", url, outcome, **opinion)
+    return doc
+
+
+async def _fetch(
+    url: str,
+    *,
+    approve: Optional[firecrawl_tier.Approver],
+    tiers: Optional[Iterable[str]],
+    timeout: int,
+    fresh: bool,
+    wait: Optional[PageWait],
+    ocr: bool,
+    opinion: dict,
+) -> CrawledDocument:
     from . import amazon, site_routes
 
     cache = _get_cache()
@@ -1092,10 +1200,23 @@ async def fetch(
             reason = loading_shell(doc.markdown or "")
             problem = None if reason else problem
         if reason is not None and any(t in order for t in ("browser", "stealth")):
+            attempts.append(f"http: {reason}")
+            if "local" in order and second_opinion_wanted(reason):
+                # A second opinion first: Firecrawl Local takes a second or
+                # two, a browser five to twenty.
+                second = await _second_opinion(
+                    url, reason, doc, attempts, amazon_session, amazon_pending, opinion
+                )
+                if second is not None:
+                    second.metadata["tiers_tried"] = attempts + ["local: ok (second opinion)"]
+                    second.request_url = url
+                    await amazon_finish(second)
+                    if not second.metadata.get("no_cache"):
+                        cache.put(second, tier_variant)
+                    return second
             # Readable but probably not the real content: let a browser render
             # it, and fall back to this text if the browser does no better.
             LOGGER.info("Tier http got %s for %s, trying a browser", reason, url)
-            attempts.append(f"http: {reason}")
             partial, partial_doc = reason, doc
             partial_junk = loading_shell(doc.markdown or "") is not None
             if best is None or len(doc.markdown) > len(best.markdown):

@@ -35,6 +35,7 @@ async def _served() -> dict[str, str]:
         ("crawl", "/thing:<id>"),
         ("crawl", "with wait_for or wait_ms"),
         ("crawl", "can reach Firecrawl again"),
+        ("crawl", "local document tier before paid Firecrawl"),
         ("crawl", "not once per URL in a loop"),
         ("crawl", "new-shopper prices"),
         ("crawl", "site-login"),

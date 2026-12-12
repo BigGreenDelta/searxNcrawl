@@ -353,3 +353,15 @@ def test_record_and_summary(tmp_path, monkeypatch):
 def test_summary_empty(tmp_path, monkeypatch):
     monkeypatch.setenv("FIRECRAWL_LOCAL_LOG_PATH", str(tmp_path / "none.jsonl"))
     assert "Nothing logged" in firecrawl_local.summary(7)
+
+
+async def test_mcp_tool_reads_the_log(tmp_path, monkeypatch):
+    from crawler import mcp_server
+
+    monkeypatch.setenv("FIRECRAWL_LOCAL_LOG_PATH", str(tmp_path / "fl.jsonl"))
+    firecrawl_local.record("second_opinion", "https://shop.test/c", "won", seconds=0.8)
+    text = await mcp_server.firecrawl_local_log(days=1)
+    assert "| shop.test | 1 | 1 | 0 | 0 | 0.8 s |" in text
+    with pytest.raises(ValueError):
+        await mcp_server.firecrawl_local_log(days=0)
+    assert "firecrawl_local_log" in mcp_server.SERVER_INSTRUCTIONS

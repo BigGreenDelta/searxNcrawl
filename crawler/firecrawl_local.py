@@ -258,10 +258,10 @@ def _cached_answer():
     return False
 
 
-def _set_state(status: str, why: str, base: str) -> None:
+def _set_state(status: str, why: str, base: str, quiet: bool = False) -> None:
     previous = _state.status
     _state.status, _state.reason, _state.checked = status, why, _clock()
-    if status == previous:
+    if status == previous or quiet:
         return
     if status == "up":
         LOGGER.info("Firecrawl Local tier on at %s (cloud hand-off off)", base)
@@ -702,7 +702,7 @@ def startup(wait_s: float = _START_WAIT_S) -> str:
             time.sleep(0.3)
         if _service.poll() is not None:
             status, why = "down", f"exited with code {_service.returncode}; see {home / 'serve.log'}"
-    _set_state(status, why, base)
+    _set_state(status, why, base, quiet=True)
     if status == "up":
         started = " (started by this server)" if _service is not None else ""
         line = f"Firecrawl Local tier: on at {base}{started}, cloud hand-off off"

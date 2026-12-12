@@ -17,6 +17,7 @@ rules below keep results complete and cheap. They apply to every caller.
 | Find pages | `search` (merged results from the configured providers) |
 | Anything on reddit.com | `reddit_posts`, `reddit_thread` |
 | How AliExpress fetches went lately | `aliexpress_fetch_log` |
+| How the free local document tier did lately | `firecrawl_local_log` |
 
 Call `crawl` once with all the URLs you need, not once per URL in a loop. Do
 not pre-filter URLs by guessing which tier will work: the server picks the tier.
@@ -27,6 +28,11 @@ Each URL goes through tiers, cheapest first, until one returns a real page:
 http (no browser), browser (Chromium, runs scripts), stealth (anti-bot
 browser), firecrawl (paid, last). The `json` output names the tier in
 `fetched_via` and lists `tiers_tried`.
+
+- PDF and Office files (also a PDF link without `.pdf`) are read for free by
+  the local tier (`fetched_via: local`); paid Firecrawl is asked only for
+  what it cannot read, such as a scanned PDF. Pass document URLs to `crawl`
+  as they are; do not look for an HTML copy first.
 
 - Pages are cached for a day. A repeat is free and says `cached Ns ago`.
 - `fresh=true` skips the cache. Use it when the page changes (prices, stock,

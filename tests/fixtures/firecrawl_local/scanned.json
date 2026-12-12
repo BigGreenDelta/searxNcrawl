@@ -1,0 +1,19 @@
+{
+ "success": true,
+ "data": {
+  "warning": "3 page(s) of this PDF are scanned images; the local engine has no OCR, so their text is missing.",
+  "markdown": "",
+  "metadata": {
+   "title": "scanned",
+   "numPages": 3,
+   "sourceURL": "https://example.org/scanned.pdf",
+   "url": "https://example.org/scanned.pdf",
+   "statusCode": 200,
+   "contentType": "application/pdf",
+   "engine": "local-pdf",
+   "creditsUsed": 0
+  },
+  "source": "local"
+ },
+ "_note": "Captured from firecrawl-local 0.1.1 serve, cloud off."
+}

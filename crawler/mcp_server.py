@@ -118,7 +118,8 @@ Web reading and search. crawl reads any URL (markdown or json) through \
 cheapest-first tiers, the last of them paid; crawl_site reads a small site; \
 search queries the configured providers; reddit_posts and reddit_thread are \
 the only way to read reddit.com; aliexpress_fetch_log reports AliExpress \
-fetches; site_sessions shows which logged-in sessions are configured. A \
+fetches; firecrawl_local_log reports the free local document tier; \
+site_sessions shows which logged-in sessions are configured. A \
 "Blocked:" result is the user's no to paid fetching: do not retry \
 or work around it. An empty page or zero results is a suspected block, not \
 absence. Each tool's description holds the tips for using it well. The \
@@ -601,6 +602,8 @@ async def crawl(
     asking for the same URL again is free. A "Blocked:" error means the user
     declined the paid tier: do not retry the same URL. For reddit.com use
     reddit_posts / reddit_thread instead: Reddit blocks plain page fetches.
+    PDF and Office files (also PDF links without .pdf) are read free by the
+    local document tier before paid Firecrawl; pass them as they are.
 
     Call crawl once with all the URLs, not once per URL in a loop. Split a
     very large batch over a few calls, so one oversized result does not drop
@@ -1106,6 +1109,29 @@ async def aliexpress_fetch_log(days: int = 7):
 
 
 @mcp.tool
+async def firecrawl_local_log(days: int = 7):
+    """
+    Summarise the Firecrawl Local tier over the last N days.
+
+    Firecrawl Local runs on this server's machine and is free. It reads
+    documents (PDF and Office files) before paid Firecrawl is asked, and it
+    gives a quick second opinion when the http tier's text looked like a
+    script shell or a partial page, before a browser is launched. The
+    summary gives document reads (ok, rejected such as scanned PDFs, error)
+    and second opinions: won or lost, times, which tier served the page
+    after a loss, and counts by host.
+
+    Args:
+        days: How many days back to count (default 7, 1-90)
+    """
+    from . import firecrawl_local
+
+    if not 1 <= days <= 90:
+        raise ValueError("days must be between 1 and 90")
+    return firecrawl_local.summary(days)
+
+
+@mcp.tool
 async def site_sessions():
     """
     Which logged-in site sessions this server uses (AliExpress, Amazon UK).
@@ -1219,6 +1245,12 @@ Examples:
         ", ".join(configured_providers())
         or "none (set a valid http(s) SEARXNG_URL and/or YDC_API_KEY)",
     )
+    from . import firecrawl_local
+
+    if "local" in fetch_chain.configured_tiers():
+        # Starts the service when FIRECRAWL_LOCAL_BIN is set, and checks that
+        # its Firecrawl cloud hand-off is off before the tier is used.
+        firecrawl_local.startup()
 
     if args.transport == "http":
         LOGGER.info("Starting MCP server on http://%s:%d/mcp", args.host, args.port)

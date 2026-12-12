@@ -1,0 +1,16 @@
+{
+ "success": true,
+ "data": {
+  "markdown": "# Risk Assessment Template\n\n|  |  |  |  |  |  |  |  |  |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| **Facility / Activity** | **Identify the hazards** |  | **Who/what may be harmed** | **Risk likelihood** | **Severity of harm** | **Overall risk** | **Existing control measures** | **Recommendations/ further action required** |\n",
+  "metadata": {
+   "sourceURL": "https://assets.publishing.service.gov.uk/media/5f6337efd3bf7f7239aa13ed/Risk_assessment_template.docx",
+   "url": "https://assets.publishing.service.gov.uk/media/5f6337efd3bf7f7239aa13ed/Risk_assessment_template.docx",
+   "statusCode": 200,
+   "contentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+   "engine": "local-document",
+   "creditsUsed": 0
+  },
+  "source": "local"
+ },
+ "_note": "Captured from firecrawl-local 0.1.1 serve, cloud off."
+}

@@ -250,6 +250,7 @@ The first crawl downloads Playwright's Chromium (about 550 MB on disk). Later ru
 | [Python API](docs/usage/python-api.md) | `crawl_page`, `crawl_site` and crawler configuration overrides |
 | [Output formats](docs/usage/output-formats.md) | Markdown and JSON structure, `CrawledDocument` |
 | [Session capture](docs/usage/session-capture.md) | Authenticated crawling with a saved browser session |
+| [Firecrawl Local tier](docs/usage/firecrawl-local.md) | Free local reading of PDF and Office files, second opinions, cloud hand-off kept off |
 | [MCP Registry](docs/registry.md) | `server.json` and the publish steps |
 | [Arcade adapter (optional)](deploy/arcade/README.md) | Shared authentication and routing through Arcade; separate deployment |
 | [Architecture](docs/overview.md) | Modules and features for contributors |

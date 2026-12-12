@@ -1,6 +1,6 @@
 # MCP Tools
 
-<!-- Updated: 2026-11-26 -->
+<!-- Updated: 2026-12-12 -->
 
 ## `crawl`
 
@@ -11,6 +11,8 @@ Crawl one or more web pages and extract their content.
 - `timeout` covers the crawl operation, excluding Chromium installation and browser startup.
 - Unknown `output_format` values fall back to Markdown.
 - The browser tiers wait for script-loaded content before capture: the page text and its finished fetch/XHR requests must stay unchanged for 1.5 s (5 s while "Loading..."-style placeholders are visible), up to 15 s. A page that still shows only loading placeholders, unrendered `{{ template }}` expressions or a bare page shell after that comes back as a failed "incomplete page" with its text attached; it is not cached, and Firecrawl is not paid to wait longer for it.
+- PDF and Office files (also PDF links without `.pdf`, found by the `http` tier) are read by the free [Firecrawl Local tier](firecrawl-local.md) before paid Firecrawl, which is asked only for what it cannot read, such as scanned PDFs. When the `http` text is a script shell or a partial page, Firecrawl Local also gets a quick second opinion before a browser is launched. Without the service, both are skipped.
+- `http` results that are binary (images, archives, other downloads) fail as `binary content` instead of coming back as decoded bytes.
 - Hash routes (`https://site/app#/results/X`) skip the `http` tier, are rendered in a browser and are cached under their own key.
 - AliExpress item pages (`/item/<id>.html`, tracking parameters dropped) come back as a product sheet built from the page's own item data request: title, price (UK region, GBP), rating, review count, orders, store, shipping to the UK, every option group with its option images, every SKU combination with price, sale price, quantity (bulk) price when the page has one, discount, stock and SKU id, the specifications table and the seller's full description. Text in the description images is read by OCR on the server (RapidOCR, offline) and quoted under each image, marked OCR. All description images download at once and are read on a worker pool shared by every crawl, in page order, within a wall-clock budget of `OCR_BUDGET_S` seconds per page (default 15, download and recognition together); an image whose recognition has not started by then is skipped, so skips fall on the last images. `OCR_MAX_IMAGES` (default 60) is a safety cap and `OCR_MAX_BYTES` (default 4 MB) the largest image downloaded. OCR text is cached per image for 30 days, and cached images cost no budget. The page ends with a numbered "Description images" list of every image URL, each marked `OCR read` (with its line count, or "no text found") or `OCR skipped` (with the reason, such as the time budget or `ocr=false`), so a caller can open the rest. With `remove_links=true` the URLs in that list are stripped too.
   - Pool size: `OCR_WORKERS` recognition threads (default: logical CPUs / 4, 1 to 4), each with its own engine and `OCR_THREADS` onnxruntime threads (default: logical CPUs / 2 / workers). The default keeps workers x threads at about the number of physical cores, so 8 cores / 16 threads gives 4 x 2. `OCR_DOWNLOADS` (default 8) caps image downloads at once per page. When AliExpress answers with its slider CAPTCHA the result is a failed page "blocked by AliExpress anti-bot", and no other tier is tried.
@@ -191,6 +193,16 @@ Which logged-in site sessions the server uses (AliExpress, Amazon UK). Per site:
 (`SITE_SESSIONS`), and `op_sign_in`, where `op` gets its sign-in from. No
 parameters, never a value. See [Logged-in site sessions](site-login.md).
 
+## `firecrawl_local_log`
+
+Summarise the [Firecrawl Local tier](firecrawl-local.md) over the last N days: document reads (ok, rejected, error) and second opinions (won, lost, error), local times, which tier served the page after a loss and how long the rest took, and counts by host.
+
+| Parameter | Type  | Default | Description                 |
+|-----------|-------|---------|-----------------------------|
+| `days`    | `int` | `7`     | Days back to count (1-90)   |
+
+The log format is in [Firecrawl Local tier](firecrawl-local.md#the-log).
+
 ## `aliexpress_fetch_log`
 
 Summarise this server's AliExpress page fetches over the last N days: totals, the challenge rate, the last challenge, the wait for a turn, and counts by tier, by day and by hour of day (UTC).
@@ -209,7 +221,7 @@ Each AliExpress page attempt (see the pacing note under `crawl`) is one JSON lin
 {"time": "2026-11-22T11:57:53+00:00", "item": "1005003561184819", "url": "https://www.aliexpress.com/item/1005003561184819.html", "tier": "route:aliexpress", "seconds": 2.1, "waited": 1.4, "outcome": "ok"}
 ```
 
-- `tier`: `route:aliexpress` or the fetch tier (`http`, `browser`, `stealth`, `vpn`, `firecrawl`).
+- `tier`: `route:aliexpress` or the fetch tier (`http`, `browser`, `stealth`, `vpn`, `local`, `firecrawl`).
 - `seconds`: the attempt, without the wait; for the item route it includes the description and OCR.
 - `waited`: seconds spent waiting for the turn.
 - `outcome`: `ok`, `challenged` (slider CAPTCHA or another bot wall) or `error` (with a `note`). A Firecrawl call the user did not approve is not logged.

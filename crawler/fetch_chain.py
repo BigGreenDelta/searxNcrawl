@@ -50,12 +50,12 @@ from .config import PLACEHOLDER_PATTERNS, SETTLE_CAP_MS, TEMPLATE_PATTERN, PageW
 from .document import CrawledDocument
 from .chromium_profile import seeded_profile, stealth_profile_kwargs
 from .fetch_cache import FetchCache
-from . import firecrawl_tier, page_pacing
+from . import firecrawl_local, firecrawl_tier, page_pacing
 
 LOGGER = logging.getLogger(__name__)
 
-ALL_TIERS = ("http", "browser", "stealth", "vpn", "firecrawl")
-FREE_TIERS = ("http", "browser", "stealth", "vpn")
+ALL_TIERS = ("http", "browser", "stealth", "vpn", "local", "firecrawl")
+FREE_TIERS = ("http", "browser", "stealth", "vpn", "local")
 DEFAULT_MIN_CHARS = 400
 
 # Phrases that only appear on bot-wall / challenge pages. Checked on short
@@ -93,7 +93,8 @@ _CHALLENGE_MARKERS = (
 _CHALLENGE_SCAN_LIMIT = 6000
 # Statuses that end the chain: the page does not exist, another tier won't help.
 _FINAL_STATUSES = (404, 410)
-_PDF_RE = re.compile(r"\.pdf($|\?)", re.IGNORECASE)
+# Tiers that can read a document (PDF, Office): Firecrawl Local, then paid.
+DOCUMENT_TIERS = ("local", "firecrawl")
 
 _cache: Optional[FetchCache] = None
 
@@ -407,9 +408,127 @@ def _passthrough(resp) -> Optional[str]:
     return text
 
 
+# Content types of documents Firecrawl Local can read (besides PDF).
+_OFFICE_TYPES = (
+    "officedocument",
+    "msword",
+    "ms-excel",
+    "ms-powerpoint",
+    "opendocument",
+    "application/rtf",
+    "text/rtf",
+    "epub",
+)
+_OFFICE_EXT = re.compile(r"\.(docx?|xlsx?|pptx?|odt|ods|odp|rtf|epub)$", re.IGNORECASE)
+# Content types whose bodies are text a page can be read from.
+_TEXT_TYPES = ("text/", "html", "xml", "json", "javascript", "rss", "atom")
+# Content types that are never text; anything else unknown is sniffed.
+_BINARY_TYPES = (
+    "image/",
+    "audio/",
+    "video/",
+    "font/",
+    "zip",
+    "gzip",
+    "compress",
+    "x-tar",
+    "rar",
+    "7z",
+    "msdownload",
+    "executable",
+    "wasm",
+)
+_SNIFF_BYTES = 2048
+
+
+def _body_head(resp) -> bytes:
+    body = getattr(resp, "body", b"")
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body[:_SNIFF_BYTES])
+    return str(body or "")[:_SNIFF_BYTES].encode("utf-8", errors="replace")
+
+
+def _looks_textual(head: bytes) -> bool:
+    if not head:
+        return True
+    if b"\x00" in head:
+        return False
+    decoded = head.decode("utf-8", errors="replace")
+    return decoded.count("\ufffd") <= len(decoded) * 0.05
+
+
+def body_kind(content_type: str, head: bytes, url: str) -> Optional[str]:
+    """"pdf" or "office" for a document, "binary" for other non-text, else None.
+
+    Content type first, then the body's magic bytes: a PDF served as
+    ``application/octet-stream`` (or with no type at all) is still a PDF.
+    """
+    from urllib.parse import urlsplit
+
+    ctype = (content_type or "").lower()
+    if "pdf" in ctype or head.lstrip()[:5] == b"%PDF-":
+        return "pdf"
+    if any(t in ctype for t in _OFFICE_TYPES) or head.startswith(b"{\\rtf"):
+        return "office"
+    path = urlsplit(url).path or ""
+    if head.startswith((b"PK\x03\x04", b"\xd0\xcf\x11\xe0")) and _OFFICE_EXT.search(path):
+        return "office"
+    if any(t in ctype for t in _TEXT_TYPES):
+        return None
+    if any(t in ctype for t in _BINARY_TYPES):
+        return "binary"
+    return None if _looks_textual(head) else "binary"
+
+
+def document_url(url: str) -> Optional[str]:
+    """"pdf" or "office" when the URL's path names a document file."""
+    from urllib.parse import urlsplit
+
+    try:
+        path = urlsplit(url).path or ""
+    except ValueError:
+        return None
+    if path.lower().endswith(".pdf"):
+        return "pdf"
+    if _OFFICE_EXT.search(path):
+        return "office"
+    return None
+
+
+def _not_a_page(url: str, final_url: str, resp, tier: str) -> Optional[CrawledDocument]:
+    """A failed result for a document or binary body, or None for a page.
+
+    Decoding a docx (a ZIP) or an image as text gives kilobytes of garbage
+    that passes the length check. Documents are marked so the chain can hand
+    them to a document reader.
+    """
+    ctype = _content_type(resp)
+    kind = body_kind(ctype, _body_head(resp), final_url)
+    if kind is None:
+        return None
+    meta = {"fetched_via": tier, "status_code": getattr(resp, "status", None), "content_type": ctype}
+    if kind == "binary":
+        message = f"binary content ({ctype or 'no content type'}), not a page"
+    else:
+        meta["document"] = kind
+        message = f"document ({kind}): needs a document reader"
+    return CrawledDocument(
+        request_url=url,
+        final_url=final_url,
+        status="failed",
+        markdown="",
+        error_message=message,
+        metadata=meta,
+    )
+
+
 def _doc_from_scrapling(url: str, resp, tier: str) -> tuple[CrawledDocument, str]:
     status = getattr(resp, "status", None)
     final_url = str(getattr(resp, "url", None) or url)
+    if status is None or status < 400:
+        odd = _not_a_page(url, final_url, resp, tier)
+        if odd is not None:
+            return odd, ""
     raw = _passthrough(resp)
     if raw is not None:
         meta = {
@@ -489,23 +608,6 @@ async def _tier_http(
         retries=1,
         **extra,
     )
-    content_type = ""
-    try:
-        content_type = (resp.headers or {}).get("content-type", "")
-    except Exception:
-        pass
-    if "pdf" in content_type.lower():
-        return (
-            CrawledDocument(
-                request_url=url,
-                final_url=url,
-                status="failed",
-                markdown="",
-                error_message="PDF: download it and convert locally",
-                metadata={"fetched_via": "http", "content_type": content_type},
-            ),
-            "",
-        )
     return _doc_from_scrapling(url, resp, "http")
 
 
@@ -727,6 +829,7 @@ def _incomplete(
     *,
     extra: Optional[dict] = None,
     note: str = "no other tier rendered more",
+    missing: str = "Products, prices or listings are probably missing",
 ) -> CrawledDocument:
     """The partial http text, reported as a failure that still carries it.
 
@@ -735,8 +838,7 @@ def _incomplete(
     request tries every tier again.
     """
     message = (
-        f"Incomplete page: {reason}; {note}. Products, prices or listings are "
-        "probably missing; the partial text is attached."
+        f"Incomplete page: {reason}; {note}. {missing}; the partial text is attached."
     )
     doc.request_url = url
     doc.status = "failed"
@@ -759,6 +861,81 @@ _RUNNERS = {
 }
 
 
+# Why an http page looked incomplete, for which Firecrawl Local gets a quick
+# try before a browser: its own fetch and HTML cleaner can see what
+# trafilatura dropped. Pages that only scripts fill (loading placeholders, an
+# empty app root) are left to the browser: a plain fetch cannot help there.
+_SECOND_OPINION_ON = ("script shell", "partial text", "Amazon product page")
+
+
+def second_opinion_wanted(reason: str) -> bool:
+    return reason.startswith(_SECOND_OPINION_ON)
+
+
+async def _second_opinion(
+    url: str,
+    reason: str,
+    http_doc: CrawledDocument,
+    http_html: str,
+    attempts: list[str],
+    amazon_session: Any,
+    amazon_pending: dict,
+    opinion: dict,
+) -> Optional[CrawledDocument]:
+    """Firecrawl Local's page when it passes the router's own checks, else None.
+
+    The page gets the same extras as an http page (product facts, Amazon
+    variants, contact links), read from the HTML Firecrawl Local fetched.
+    Amazon variants come from the http tier's HTML instead when only that
+    one carries the variant data, with the session it was fetched with.
+    It is accepted only if it is not a challenge, is long enough and is not
+    itself a shell or partial page; otherwise the browser tiers go on as
+    before. ``opinion`` collects the outcome for the log.
+    """
+    from . import amazon
+
+    waited = await page_pacing.wait_turn(url)
+    result = await firecrawl_local.scrape(
+        url, timeout=firecrawl_local.second_timeout(), raw_html=True
+    )
+    if result is None:  # not running, or refused: the chain goes on as before
+        return None
+    doc, html = result.doc, result.html
+    if doc.status != "failed" and html:
+        _add_product_facts(doc, html)
+        if amazon_session is not None and not amazon_shell(doc, html):
+            used, variants_html = amazon_session, html
+            if amazon.twister(html) is None and http_html and amazon.twister(http_html) is not None:
+                variants_html = http_html
+            elif used.configured:
+                used = amazon.SessionInfo(None, True, "the local tier sends no session")
+            amazon_pending[id(doc)] = (variants_html, used)
+        _add_contact_links(doc, html)
+    problem = _verdict(doc, html) or needs_browser(doc, html)
+    if problem is None and result.needs_javascript:
+        problem = "Firecrawl Local says the page needs JavaScript"
+    page_pacing.record(
+        url, "local", result.seconds, _outcome(doc, problem), waited=waited, note=problem or ""
+    )
+    opinion.update(
+        outcome="won" if problem is None else ("error" if doc.status == "failed" else "lost"),
+        trigger=reason.split(" (")[0],
+        seconds=result.seconds,
+        http_chars=len(http_doc.markdown or ""),
+        local_chars=len(doc.markdown or ""),
+        reason=problem,
+        ended=time.monotonic(),
+    )
+    if problem is None:
+        LOGGER.info("Firecrawl Local second opinion won for %s in %.1fs", url, result.seconds)
+        doc.metadata["second_opinion"] = reason
+        return doc
+    LOGGER.info("Firecrawl Local second opinion lost for %s: %s", url, problem)
+    attempts.append(f"local: second opinion lost: {problem}")
+    amazon_pending.pop(id(doc), None)
+    return None
+
+
 async def fetch(
     url: str,
     *,
@@ -777,6 +954,44 @@ async def fetch(
     tells site routes that read text from images (AliExpress descriptions)
     to skip it; such a page is cached apart from the OCR one.
     """
+    opinion: dict = {}
+    doc = await _fetch(
+        url,
+        approve=approve,
+        tiers=tiers,
+        timeout=timeout,
+        fresh=fresh,
+        wait=wait,
+        ocr=ocr,
+        opinion=opinion,
+    )
+    if opinion:
+        # One log line per second opinion; after a loss, also how the rest of
+        # the chain went, so a week of use shows what the try saves or costs.
+        outcome = opinion.pop("outcome")
+        ended = opinion.pop("ended")
+        if outcome != "won":
+            opinion["after_seconds"] = time.monotonic() - ended
+            opinion["final_tier"] = (
+                "incomplete"
+                if doc.metadata.get("incomplete")
+                else doc.metadata.get("fetched_via") if doc.status != "failed" else "none"
+            )
+        firecrawl_local.record("second_opinion", url, outcome, **opinion)
+    return doc
+
+
+async def _fetch(
+    url: str,
+    *,
+    approve: Optional[firecrawl_tier.Approver],
+    tiers: Optional[Iterable[str]],
+    timeout: int,
+    fresh: bool,
+    wait: Optional[PageWait],
+    ocr: bool,
+    opinion: dict,
+) -> CrawledDocument:
     from . import amazon, site_routes
 
     cache = _get_cache()
@@ -791,9 +1006,17 @@ async def fetch(
     attempts: list[str] = []
     best: Optional[CrawledDocument] = None
 
-    if _PDF_RE.search(url):
-        order = [t for t in order if t == "firecrawl"]
-        attempts.append("free tiers: PDF, download it and convert locally")
+    # A document (PDF, Office file) is read by Firecrawl Local, and by paid
+    # Firecrawl only when that cannot. Known from the URL here, or from the
+    # http tier's content type and body below.
+    document = document_url(url)
+    if document:
+        order = [t for t in order if t in DOCUMENT_TIERS]
+        attempts.append(f"web tiers: skipped, {document} document URL")
+    # Text Firecrawl Local got from a document it could not fully read (a
+    # scanned PDF), returned if paid Firecrawl does not do better.
+    doc_partial: Optional[CrawledDocument] = None
+    doc_partial_why = ""
 
     routed = await _run_route(url, order, timeout, attempts, ocr)
     if routed is not None:
@@ -828,6 +1051,8 @@ async def fetch(
     shell: Optional[str] = None
     shell_doc: Optional[CrawledDocument] = None
     for tier in order:
+        if document and tier not in DOCUMENT_TIERS:
+            continue
         if tier == "http" and (hash_route(url) or (wait and wait.explicit)):
             why = "hash route" if hash_route(url) else "wait_for/wait_ms"
             attempts.append(f"http: skipped, {why} needs a browser")
@@ -845,6 +1070,61 @@ async def fetch(
             and not shell
         ):
             attempts.append("stealth: skipped, page is short but not blocked")
+            continue
+        # Firecrawl Local reads documents and gives second opinions; it is not
+        # a general page tier.
+        if tier == "local":
+            if not document:
+                continue
+            waited = await page_pacing.wait_turn(url)
+            try:
+                result = await firecrawl_local.scrape(
+                    url, timeout=firecrawl_local.document_timeout()
+                )
+            except Exception as exc:  # noqa: BLE001 - paid Firecrawl still gets its go
+                LOGGER.warning("Firecrawl Local failed for %s: %s", url, exc)
+                attempts.append(f"local: {type(exc).__name__}: {exc}"[:300])
+                continue
+            if result is None:
+                attempts.append("local: skipped, Firecrawl Local is not available")
+                continue
+            problem = firecrawl_local.document_problem(result)
+            local_doc = result.doc
+            page_pacing.record(
+                url, "local", result.seconds, _outcome(local_doc, problem),
+                waited=waited, note=problem or "",
+            )
+            firecrawl_local.record(
+                "document",
+                url,
+                "ok" if problem is None else ("error" if local_doc.status == "failed" else "rejected"),
+                document=document,
+                seconds=result.seconds,
+                engine=result.engine or None,
+                chars=len(local_doc.markdown or ""),
+                pages=result.pages,
+                scanned=result.scanned_pages or None,
+                reason=problem,
+            )
+            if problem is None:
+                LOGGER.info("Read %s via Firecrawl Local in %.1fs", url, result.seconds)
+                if result.scanned_pages:
+                    local_doc.metadata["warning"] = (
+                        f"{result.scanned_pages} of {result.pages} PDF pages are scanned "
+                        "images; their text is missing"
+                    )
+                local_doc.metadata["tiers_tried"] = attempts + ["local: ok"]
+                local_doc.request_url = url
+                cache.put(local_doc, tier_variant)
+                return local_doc
+            LOGGER.info("Firecrawl Local rejected %s: %s", url, problem)
+            attempts.append(f"local: {problem}")
+            if local_doc.metadata.get("status_code") in _FINAL_STATUSES:
+                local_doc.metadata["tiers_tried"] = attempts
+                local_doc.markdown = ""
+                return local_doc
+            if local_doc.status != "failed" and (local_doc.markdown or "").strip():
+                doc_partial, doc_partial_why = local_doc, problem
             continue
         # The VPN exit is for blocks on this IP, not for pages that are just short.
         if tier == "vpn" and not blocked_seen:
@@ -889,6 +1169,14 @@ async def fetch(
             )
             blocked_seen = True
             continue
+        if doc.metadata.get("document") and tier != "firecrawl":
+            # The server sent a PDF or Office file: browsers cannot read it,
+            # a document reader can.
+            document = doc.metadata["document"]
+            attempts.append(f"{tier}: {doc.error_message}")
+            if any(t in order for t in ("browser", "stealth", "vpn")):
+                attempts.append("browser tiers: skipped, a document needs a document reader")
+            continue
         if html and doc.status != "failed":
             _add_product_facts(doc, html)
             if amazon_session is not None and not amazon_shell(doc, html):
@@ -900,6 +1188,9 @@ async def fetch(
                 amazon_pending[id(doc)] = (html, used)
             _add_contact_links(doc, html)
         problem = _verdict(doc, html)
+        if document and tier == "firecrawl" and doc.status != "failed":
+            # Documents have no length minimum: a one-page form is all there is.
+            problem = None if (doc.markdown or "").strip() else "no text in the document"
         elapsed = time.monotonic() - start
         if not (tier == "firecrawl" and doc.metadata.get("blocked")):
             # A Firecrawl call the user did not approve never left: no line.
@@ -919,10 +1210,29 @@ async def fetch(
             reason = loading_shell(doc.markdown or "")
             problem = None if reason else problem
         if reason is not None and any(t in order for t in ("browser", "stealth")):
+            attempts.append(f"http: {reason}")
+            if "local" in order and second_opinion_wanted(reason):
+                # A second opinion first: Firecrawl Local takes a second or
+                # two, a browser five to twenty.
+                try:
+                    second = await _second_opinion(
+                        url, reason, doc, html, attempts, amazon_session, amazon_pending, opinion
+                    )
+                except Exception as exc:  # noqa: BLE001 - the browser tiers still get their go
+                    LOGGER.warning("Firecrawl Local second opinion failed for %s: %s", url, exc)
+                    attempts.append(f"local: second opinion failed: {type(exc).__name__}")
+                    opinion.update(outcome="error", reason=type(exc).__name__, ended=time.monotonic())
+                    second = None
+                if second is not None:
+                    second.metadata["tiers_tried"] = attempts + ["local: ok (second opinion)"]
+                    second.request_url = url
+                    await amazon_finish(second)
+                    if not second.metadata.get("no_cache"):
+                        cache.put(second, tier_variant)
+                    return second
             # Readable but probably not the real content: let a browser render
             # it, and fall back to this text if the browser does no better.
             LOGGER.info("Tier http got %s for %s, trying a browser", reason, url)
-            attempts.append(f"http: {reason}")
             partial, partial_doc = reason, doc
             partial_junk = loading_shell(doc.markdown or "") is not None
             if best is None or len(doc.markdown) > len(best.markdown):
@@ -971,6 +1281,20 @@ async def fetch(
                 },
                 note="Firecrawl was not approved",
             )
+        if doc.metadata.get("blocked") and doc_partial is not None:
+            return _incomplete(
+                doc_partial,
+                doc_partial_why,
+                attempts,
+                url,
+                extra={
+                    k: doc.metadata[k]
+                    for k in ("blocked", "approval_reason", "credits_used_this_period")
+                    if k in doc.metadata
+                },
+                note="Firecrawl (paid, with OCR) was not approved",
+                missing="Text on scanned pages is missing",
+            )
         if doc.metadata.get("blocked"):
             return CrawledDocument(
                 request_url=url,
@@ -994,6 +1318,15 @@ async def fetch(
         # Two shells: return the one with more text.
         if len(shell_doc.markdown) > len(best.markdown):
             best, partial = None, None
+    if best is None and doc_partial is not None:
+        return _incomplete(
+            doc_partial,
+            doc_partial_why,
+            attempts,
+            url,
+            note="no other tier read more",
+            missing="Text on scanned pages is missing",
+        )
     if best is None and shell_doc is not None:
         return _incomplete(
             await amazon_finish(shell_doc),

@@ -93,6 +93,30 @@ logged-out sheets are cached apart, and a sheet shown logged out because the
 session could not be used is not cached. After a fresh login the next crawl
 reads the page again.
 
+## Amazon UK
+
+`SITE_SESSIONS` also takes `amazon=op://<vault>/<item>/<field>`, captured
+with `site-login --site amazon`. Amazon has no route of its own: the `http`
+tier sends the session's amazon.co.uk cookies with a product page, and the
+variant price calls go out with the same cookies, so every price on the sheet
+is one shopper's. Browser tiers send no session.
+
+The first line of the product facts says whose prices and delivery dates the
+sheet shows. It is read from the page itself (the account greeting and the
+page's Prime flag), not from the configuration:
+
+- Logged in: "your own, logged in with your Amazon session", with "(Prime)"
+  when the page says so.
+- Logged out: with the reason (no session on this server, the saved login has
+  expired, the session was not accepted, or a browser tier served the page).
+  Delivery dates on a logged-out sheet are not Prime dates.
+
+The login cookies the server looks for (`at-acbuk`, `sess-at-acbuk`) are not
+yet confirmed on a real login, so the session's cookies are sent even when
+neither is there, and the page's greeting decides which line the sheet gets. Logged-in and logged-out Amazon sheets are
+cached apart, and a logged-out sheet shown while a session is configured is
+not cached.
+
 ## Refresh
 
 Run `site-login` again with the same vault and item. The server reads the

@@ -606,6 +606,72 @@ _ENV_ALLOW = (
 )
 
 _service: Optional[subprocess.Popen] = None
+# Windows job object that ends the service with this process (kept open).
+_job: Any = None
+
+
+def _die_with_parent() -> None:
+    """Linux, in the child before exec: SIGTERM when the server process dies.
+
+    uvicorn re-raises SIGTERM after a graceful shutdown, so atexit handlers
+    do not run; without this the service would outlive the server.
+    """
+    import ctypes
+    import signal
+
+    PR_SET_PDEATHSIG = 1
+    ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+
+
+def _join_kill_on_close_job(proc: subprocess.Popen) -> None:
+    """Windows: put the service in a job that is killed when this process ends."""
+    global _job
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", Basic),
+            ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
+    ]
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
+    info = Extended()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    JobObjectExtendedLimitInformation = 9
+    if not kernel32.SetInformationJobObject(
+        job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+    ):
+        raise OSError(ctypes.get_last_error(), "SetInformationJobObject failed")
+    if not kernel32.AssignProcessToJobObject(job, int(proc._handle)):  # type: ignore[attr-defined]
+        raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
+    _job = job
 
 
 def service_home() -> Path:
@@ -683,6 +749,9 @@ def startup(wait_s: float = _START_WAIT_S) -> str:
         home.mkdir(parents=True, exist_ok=True)
         log = open(home / "serve.log", "ab")  # noqa: SIM115 - lives as long as the child
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        extra: dict = {}
+        if sys.platform.startswith("linux"):
+            extra["preexec_fn"] = _die_with_parent
         try:
             _service = subprocess.Popen(
                 service_command(binary, base),
@@ -692,6 +761,7 @@ def startup(wait_s: float = _START_WAIT_S) -> str:
                 stderr=subprocess.STDOUT,
                 cwd=str(home),
                 creationflags=flags,
+                **extra,
             )
         except OSError as exc:
             log.close()
@@ -699,6 +769,11 @@ def startup(wait_s: float = _START_WAIT_S) -> str:
             LOGGER.error(line)
             return line
         atexit.register(_stop_service)
+        if sys.platform == "win32":
+            try:
+                _join_kill_on_close_job(_service)
+            except Exception as exc:  # noqa: BLE001 - the next start adopts a leftover
+                LOGGER.warning("Firecrawl Local: no kill-on-close job (%s); it may outlive the server", exc)
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline and _service.poll() is None:
             status, why = _probe_sync(base)

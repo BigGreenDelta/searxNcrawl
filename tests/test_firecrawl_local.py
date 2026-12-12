@@ -288,6 +288,8 @@ def test_startup_starts_the_binary_with_the_clean_env(fake_local, monkeypatch, t
     assert started["cmd"][:4] == ["/opt/fl/firecrawl-local", "serve", "--browser", "never"]
     assert "FIRECRAWL_API_KEY" not in started["env"]
     assert started["env"]["FIRECRAWL_CLOUD"] == "off"
+    if firecrawl_local.sys.platform.startswith("linux"):
+        assert started["preexec_fn"] is firecrawl_local._die_with_parent
     assert started["stdout"] is not None and started["stdout"] is not subprocess.PIPE
     assert firecrawl_local._state.status == "up"
     firecrawl_local._service = None

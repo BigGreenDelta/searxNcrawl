@@ -42,7 +42,7 @@ Set `FIRECRAWL_LOCAL_BIN` to the binary. At startup the MCP server runs:
 firecrawl-local serve --browser never --host 127.0.0.1 --port <port of FIRECRAWL_LOCAL_URL>
 ```
 
-with an environment built from an allowlist (`PATH`, `HOME`, `TEMP` and the like): no `FIRECRAWL_API_KEY`, no `FIRECRAWL_API_URL`, no proxy settings, plus `FIRECRAWL_CLOUD=off`, `FIRECRAWL_LOCAL_BROWSER=never`, `FIRECRAWL_LOCAL_HOME` and `FIRECRAWL_CLI_CREDENTIALS` pointing at a file that does not exist, so no saved login is read. Its output goes to `serve.log` in `FIRECRAWL_LOCAL_HOME`, never to the server's stdout. The server stops it on exit. A service already listening on the port is used as it is when it passes the cloud check (for example one left over after the server was killed); one that fails the check is left alone and the tier stays off.
+with an environment built from an allowlist (`PATH`, `HOME`, `TEMP` and the like): no `FIRECRAWL_API_KEY`, no `FIRECRAWL_API_URL`, no proxy settings, plus `FIRECRAWL_CLOUD=off`, `FIRECRAWL_LOCAL_BROWSER=never`, `FIRECRAWL_LOCAL_HOME` and `FIRECRAWL_CLI_CREDENTIALS` pointing at a file that does not exist, so no saved login is read. Its output goes to `serve.log` in `FIRECRAWL_LOCAL_HOME`, never to the server's stdout. It ends with the server, also when the server is killed: on Linux through `PR_SET_PDEATHSIG`, on Windows through a job object that kills it when the server's handle closes. A service already listening on the port is used as it is when it passes the cloud check (for example one left over after the server was killed); one that fails the check is left alone and the tier stays off.
 
 The startup log says how the tier is:
 

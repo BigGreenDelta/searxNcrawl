@@ -407,9 +407,112 @@ def _passthrough(resp) -> Optional[str]:
     return text
 
 
+# Content types of documents Firecrawl Local can read (besides PDF).
+_OFFICE_TYPES = (
+    "officedocument",
+    "msword",
+    "ms-excel",
+    "ms-powerpoint",
+    "opendocument",
+    "application/rtf",
+    "text/rtf",
+    "epub",
+)
+_OFFICE_EXT = re.compile(r"\.(docx?|xlsx?|pptx?|odt|ods|odp|rtf|epub)$", re.IGNORECASE)
+# Content types whose bodies are text a page can be read from.
+_TEXT_TYPES = ("text/", "html", "xml", "json", "javascript", "rss", "atom")
+# Content types that are never text; anything else unknown is sniffed.
+_BINARY_TYPES = (
+    "image/",
+    "audio/",
+    "video/",
+    "font/",
+    "zip",
+    "gzip",
+    "compress",
+    "x-tar",
+    "rar",
+    "7z",
+    "msdownload",
+    "executable",
+    "wasm",
+)
+_SNIFF_BYTES = 2048
+
+
+def _body_head(resp) -> bytes:
+    body = getattr(resp, "body", b"")
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body[:_SNIFF_BYTES])
+    return str(body or "")[:_SNIFF_BYTES].encode("utf-8", errors="replace")
+
+
+def _looks_textual(head: bytes) -> bool:
+    if not head:
+        return True
+    if b"\x00" in head:
+        return False
+    decoded = head.decode("utf-8", errors="replace")
+    return decoded.count("\ufffd") <= len(decoded) * 0.05
+
+
+def body_kind(content_type: str, head: bytes, url: str) -> Optional[str]:
+    """"pdf" or "office" for a document, "binary" for other non-text, else None.
+
+    Content type first, then the body's magic bytes: a PDF served as
+    ``application/octet-stream`` (or with no type at all) is still a PDF.
+    """
+    from urllib.parse import urlsplit
+
+    ctype = (content_type or "").lower()
+    if "pdf" in ctype or head.lstrip()[:5] == b"%PDF-":
+        return "pdf"
+    if any(t in ctype for t in _OFFICE_TYPES) or head.startswith(b"{\\rtf"):
+        return "office"
+    path = urlsplit(url).path or ""
+    if head.startswith((b"PK\x03\x04", b"\xd0\xcf\x11\xe0")) and _OFFICE_EXT.search(path):
+        return "office"
+    if any(t in ctype for t in _TEXT_TYPES):
+        return None
+    if any(t in ctype for t in _BINARY_TYPES):
+        return "binary"
+    return None if _looks_textual(head) else "binary"
+
+
+def _not_a_page(url: str, final_url: str, resp, tier: str) -> Optional[CrawledDocument]:
+    """A failed result for a document or binary body, or None for a page.
+
+    Decoding a docx (a ZIP) or an image as text gives kilobytes of garbage
+    that passes the length check. Documents are marked so the chain can hand
+    them to a document reader.
+    """
+    ctype = _content_type(resp)
+    kind = body_kind(ctype, _body_head(resp), final_url)
+    if kind is None:
+        return None
+    meta = {"fetched_via": tier, "status_code": getattr(resp, "status", None), "content_type": ctype}
+    if kind == "binary":
+        message = f"binary content ({ctype or 'no content type'}), not a page"
+    else:
+        meta["document"] = kind
+        message = f"document ({kind}): needs a document reader"
+    return CrawledDocument(
+        request_url=url,
+        final_url=final_url,
+        status="failed",
+        markdown="",
+        error_message=message,
+        metadata=meta,
+    )
+
+
 def _doc_from_scrapling(url: str, resp, tier: str) -> tuple[CrawledDocument, str]:
     status = getattr(resp, "status", None)
     final_url = str(getattr(resp, "url", None) or url)
+    if status is None or status < 400:
+        odd = _not_a_page(url, final_url, resp, tier)
+        if odd is not None:
+            return odd, ""
     raw = _passthrough(resp)
     if raw is not None:
         meta = {
@@ -489,23 +592,6 @@ async def _tier_http(
         retries=1,
         **extra,
     )
-    content_type = ""
-    try:
-        content_type = (resp.headers or {}).get("content-type", "")
-    except Exception:
-        pass
-    if "pdf" in content_type.lower():
-        return (
-            CrawledDocument(
-                request_url=url,
-                final_url=url,
-                status="failed",
-                markdown="",
-                error_message="PDF: download it and convert locally",
-                metadata={"fetched_via": "http", "content_type": content_type},
-            ),
-            "",
-        )
     return _doc_from_scrapling(url, resp, "http")
 
 

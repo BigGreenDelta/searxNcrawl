@@ -503,6 +503,7 @@ def test_vpn_tier_only_with_a_proxy(monkeypatch):
         "browser",
         "stealth",
         "vpn",
+        "local",
         "firecrawl",
     ]
 
@@ -647,3 +648,88 @@ def test_settle_cap_fits_inside_the_tier_timeout():
     assert fetch_chain.settle_cap_ms(10) == 4000
     assert fetch_chain.settle_cap_ms(60, PageWait(wait_ms=5000)) == SETTLE_CAP_MS + 5000
     assert fetch_chain.browser_timeout(15) == 30
+
+
+# --- B1: documents and binary bodies are not pages ----------------------------------
+
+
+def _scrapling_resp(url: str, ctype: str, body: bytes, status: int = 200):
+    import types
+
+    return types.SimpleNamespace(
+        status=status,
+        url=url,
+        headers={"content-type": ctype} if ctype else {},
+        body=body,
+        encoding="utf-8",
+        html_content=body.decode("utf-8", errors="replace"),
+    )
+
+
+def _docx_bytes() -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>" * 400)
+        zf.writestr("word/document.xml", "<w:document>" + "text " * 2000 + "</w:document>")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "ctype",
+    [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/octet-stream",
+        "",
+    ],
+)
+def test_docx_bytes_are_a_document_not_a_page(ctype):
+    url = "https://gov.test/media/Risk_assessment_template.docx"
+    doc, html = fetch_chain._doc_from_scrapling(url, _scrapling_resp(url, ctype, _docx_bytes()), "http")
+    assert doc.status == "failed"
+    assert doc.metadata["document"] == "office"
+    assert doc.markdown == "" and html == ""
+    assert "PK" not in (doc.error_message or "")
+
+
+@pytest.mark.parametrize("ctype", ["application/pdf", "application/octet-stream", "binary/octet-stream", ""])
+def test_pdf_without_pdf_in_the_url_is_a_document(ctype):
+    url = "https://arxiv.test/pdf/1706.03762"
+    resp = _scrapling_resp(url, ctype, b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n" + b"\x00" * 50)
+    doc, _ = fetch_chain._doc_from_scrapling(url, resp, "http")
+    assert doc.status == "failed" and doc.metadata["document"] == "pdf"
+
+
+@pytest.mark.parametrize(
+    "ctype, body",
+    [
+        ("image/png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+        ("application/zip", b"PK\x03\x04\x14\x00\x00\x00"),
+        ("application/octet-stream", b"\x7fELF\x02\x01\x01\x00\x00\x00"),
+        ("", b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03"),
+    ],
+)
+def test_other_binary_bodies_fail_without_garbage(ctype, body):
+    url = "https://files.test/download"
+    doc, _ = fetch_chain._doc_from_scrapling(url, _scrapling_resp(url, ctype, body * 100), "http")
+    assert doc.status == "failed"
+    assert "binary content" in doc.error_message
+    assert "document" not in doc.metadata
+    assert doc.markdown == ""
+
+
+def test_text_and_html_are_still_pages():
+    url = "https://a.test/page"
+    html = ("<html><body><article><p>" + "Readable words here. " * 80 + "</p></article></body></html>").encode()
+    doc, _ = fetch_chain._doc_from_scrapling(url, _scrapling_resp(url, "text/html; charset=utf-8", html), "http")
+    assert doc.status == "success" and "Readable words" in doc.markdown
+    doc, _ = fetch_chain._doc_from_scrapling(url, _scrapling_resp(url, "application/octet-stream", b"plain words " * 50), "http")
+    assert doc.status == "success"
+
+
+def test_error_status_is_still_an_http_error_not_a_document():
+    url = "https://a.test/missing.pdf"
+    doc, _ = fetch_chain._doc_from_scrapling(url, _scrapling_resp(url, "application/pdf", b"%PDF-1.4", 404), "http")
+    assert doc.error_message == "HTTP 404"

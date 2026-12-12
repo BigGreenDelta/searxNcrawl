@@ -54,8 +54,8 @@ from . import firecrawl_tier, page_pacing
 
 LOGGER = logging.getLogger(__name__)
 
-ALL_TIERS = ("http", "browser", "stealth", "vpn", "firecrawl")
-FREE_TIERS = ("http", "browser", "stealth", "vpn")
+ALL_TIERS = ("http", "browser", "stealth", "vpn", "local", "firecrawl")
+FREE_TIERS = ("http", "browser", "stealth", "vpn", "local")
 DEFAULT_MIN_CHARS = 400
 
 # Phrases that only appear on bot-wall / challenge pages. Checked on short
@@ -845,6 +845,10 @@ async def fetch(
             and not shell
         ):
             attempts.append("stealth: skipped, page is short but not blocked")
+            continue
+        # Firecrawl Local reads documents and gives second opinions; it is not
+        # a general page tier.
+        if tier == "local":
             continue
         # The VPN exit is for blocks on this IP, not for pages that are just short.
         if tier == "vpn" and not blocked_seen:

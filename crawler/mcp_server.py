@@ -1219,6 +1219,12 @@ Examples:
         ", ".join(configured_providers())
         or "none (set a valid http(s) SEARXNG_URL and/or YDC_API_KEY)",
     )
+    from . import firecrawl_local
+
+    if "local" in fetch_chain.configured_tiers():
+        # Starts the service when FIRECRAWL_LOCAL_BIN is set, and checks that
+        # its Firecrawl cloud hand-off is off before the tier is used.
+        firecrawl_local.startup()
 
     if args.transport == "http":
         LOGGER.info("Starting MCP server on http://%s:%d/mcp", args.host, args.port)

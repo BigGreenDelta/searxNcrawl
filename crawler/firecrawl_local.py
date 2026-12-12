@@ -340,14 +340,18 @@ async def scrape(url: str, *, timeout: float, raw_html: bool = False) -> Optiona
         body = resp.json()
     except ValueError:
         body = {}
+    if not isinstance(body, dict):
+        body = {}
     if resp.status_code != 200 or not body.get("success"):
         error = body.get("error") or body.get("code") or resp.text[:200]
         return LocalResult(
             _failed(url, f"Firecrawl Local HTTP {resp.status_code}: {error}"),
             seconds=seconds,
         )
-    data = body.get("data") or {}
-    meta = data.get("metadata") or {}
+    data = body.get("data")
+    data = data if isinstance(data, dict) else {}
+    meta = data.get("metadata")
+    meta = meta if isinstance(meta, dict) else {}
     engine = str(meta.get("engine") or "")
     warning = str(data.get("warning") or "")
     status = meta.get("statusCode")
@@ -361,7 +365,8 @@ async def scrape(url: str, *, timeout: float, raw_html: bool = False) -> Optiona
     }
     if isinstance(pages, int):
         doc_meta["pages"] = pages
-    markdown = data.get("markdown") or ""
+    markdown = data.get("markdown")
+    markdown = markdown if isinstance(markdown, str) else ""
     final_url = meta.get("url") or meta.get("sourceURL") or url
     if data.get("blocked"):
         doc = _failed(url, "Firecrawl Local: blocked", **doc_meta)
@@ -378,7 +383,7 @@ async def scrape(url: str, *, timeout: float, raw_html: bool = False) -> Optiona
         )
     return LocalResult(
         doc,
-        html=data.get("rawHtml") or "",
+        html=data.get("rawHtml") if isinstance(data.get("rawHtml"), str) else "",
         engine=engine,
         warning=warning,
         pages=pages if isinstance(pages, int) else None,

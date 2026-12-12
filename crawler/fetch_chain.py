@@ -876,6 +876,7 @@ async def _second_opinion(
     url: str,
     reason: str,
     http_doc: CrawledDocument,
+    http_html: str,
     attempts: list[str],
     amazon_session: Any,
     amazon_pending: dict,
@@ -885,6 +886,8 @@ async def _second_opinion(
 
     The page gets the same extras as an http page (product facts, Amazon
     variants, contact links), read from the HTML Firecrawl Local fetched.
+    Amazon variants come from the http tier's HTML instead when only that
+    one carries the variant data, with the session it was fetched with.
     It is accepted only if it is not a challenge, is long enough and is not
     itself a shell or partial page; otherwise the browser tiers go on as
     before. ``opinion`` collects the outcome for the log.
@@ -901,10 +904,12 @@ async def _second_opinion(
     if doc.status != "failed" and html:
         _add_product_facts(doc, html)
         if amazon_session is not None and not amazon_shell(doc, html):
-            used = amazon_session
-            if used.configured:
+            used, variants_html = amazon_session, html
+            if amazon.twister(html) is None and http_html and amazon.twister(http_html) is not None:
+                variants_html = http_html
+            elif used.configured:
                 used = amazon.SessionInfo(None, True, "the local tier sends no session")
-            amazon_pending[id(doc)] = (html, used)
+            amazon_pending[id(doc)] = (variants_html, used)
         _add_contact_links(doc, html)
     problem = _verdict(doc, html) or needs_browser(doc, html)
     if problem is None and result.needs_javascript:
@@ -1072,9 +1077,14 @@ async def _fetch(
             if not document:
                 continue
             waited = await page_pacing.wait_turn(url)
-            result = await firecrawl_local.scrape(
-                url, timeout=firecrawl_local.document_timeout()
-            )
+            try:
+                result = await firecrawl_local.scrape(
+                    url, timeout=firecrawl_local.document_timeout()
+                )
+            except Exception as exc:  # noqa: BLE001 - paid Firecrawl still gets its go
+                LOGGER.warning("Firecrawl Local failed for %s: %s", url, exc)
+                attempts.append(f"local: {type(exc).__name__}: {exc}"[:300])
+                continue
             if result is None:
                 attempts.append("local: skipped, Firecrawl Local is not available")
                 continue
@@ -1204,9 +1214,15 @@ async def _fetch(
             if "local" in order and second_opinion_wanted(reason):
                 # A second opinion first: Firecrawl Local takes a second or
                 # two, a browser five to twenty.
-                second = await _second_opinion(
-                    url, reason, doc, attempts, amazon_session, amazon_pending, opinion
-                )
+                try:
+                    second = await _second_opinion(
+                        url, reason, doc, html, attempts, amazon_session, amazon_pending, opinion
+                    )
+                except Exception as exc:  # noqa: BLE001 - the browser tiers still get their go
+                    LOGGER.warning("Firecrawl Local second opinion failed for %s: %s", url, exc)
+                    attempts.append(f"local: second opinion failed: {type(exc).__name__}")
+                    opinion.update(outcome="error", reason=type(exc).__name__, ended=time.monotonic())
+                    second = None
                 if second is not None:
                     second.metadata["tiers_tried"] = attempts + ["local: ok (second opinion)"]
                     second.request_url = url

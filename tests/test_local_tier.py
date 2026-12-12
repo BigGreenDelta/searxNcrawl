@@ -380,3 +380,56 @@ def test_second_opinion_triggers():
     assert fetch_chain.second_opinion_wanted("Amazon product page without the product (page frame only)")
     assert not fetch_chain.second_opinion_wanted("loading placeholders (2 lines, 10 chars of other text)")
     assert not fetch_chain.second_opinion_wanted("empty app root (0 chars shown in <body>, text only from page metadata)")
+
+
+async def test_variants_come_from_http_html_when_only_it_has_them(chain, fake_local, monkeypatch):
+    from crawler import amazon
+
+    url = "https://www.amazon.co.uk/dp/B06XW46R2R"
+    calls, script = chain
+    http_html = SHELL_HTML + "<!-- twister -->"
+    script["http"] = (_doc(url, LONG, "http"), http_html)
+    script["browser"] = (_doc(url, LONG, "browser"), "")
+    fake_local.html(url, FULL_TEXT, FULL_HTML)
+    session = amazon.SessionInfo({"session-id": "1"}, True, "")
+    monkeypatch.setattr(amazon, "session_for", lambda u: session)
+    monkeypatch.setattr(amazon, "twister", lambda h: object() if "twister" in h else None)
+    seen = {}
+
+    async def variants(doc, html, session=None):
+        seen.update(html=html, session=session)
+
+    monkeypatch.setattr(fetch_chain, "_add_amazon_variants", variants)
+    doc = await fetch_chain.fetch(url)
+    assert doc.metadata["fetched_via"] == "local"
+    assert seen["html"] == http_html
+    assert seen["session"] is session  # the http fetch's own session
+
+
+@pytest.mark.parametrize("body", [["not", "a", "dict"], {"success": True, "data": "oops"}, "plain text"])
+async def test_garbage_answers_never_break_the_chain(chain, fake_local, body):
+    calls, script = _shell_http(chain)
+    fake_local.pages[SHOP_URL] = (200, body)
+    doc = await fetch_chain.fetch(SHOP_URL)
+    assert doc.metadata["fetched_via"] == "browser"
+    fake_local.pages[PDF_URL] = (200, body)
+    script["firecrawl"] = _doc(PDF_URL, LONG, "firecrawl")
+    doc = await fetch_chain.fetch(PDF_URL)
+    assert doc.metadata["fetched_via"] == "firecrawl"
+
+
+async def test_an_exception_in_the_local_tier_is_contained(chain, fake_local, monkeypatch, tmp_path):
+    async def boom(*a, **k):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(firecrawl_local, "scrape", boom)
+    calls, script = _shell_http(chain)
+    doc = await fetch_chain.fetch(SHOP_URL)
+    assert doc.metadata["fetched_via"] == "browser"
+    assert "local: second opinion failed: RuntimeError" in doc.metadata["tiers_tried"]
+    entry = _log(tmp_path)[-1]
+    assert entry["outcome"] == "error" and entry["final_tier"] == "browser"
+    script["firecrawl"] = _doc(PDF_URL, LONG, "firecrawl")
+    doc = await fetch_chain.fetch(PDF_URL)
+    assert doc.metadata["fetched_via"] == "firecrawl"
+    assert any(t.startswith("local: RuntimeError") for t in doc.metadata["tiers_tried"])
